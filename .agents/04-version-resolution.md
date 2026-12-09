@@ -482,6 +482,12 @@ bump can still advance such an entry, within its major, and it stays pinned.
   bare for such an entry.
 * **url** — `GET spec.url` and return `data[fields.tags].stable`. No hash.
 
+For the npm paths, a `latest` tag is a channel, not a stability promise: when it
+points at a prerelease, the packument is read and its newest stable release is
+resolved instead (one extra request), unless `JUP_ENABLE_PRERELEASES=1` keeps
+the tag's target. If the source publishes no stable release at all, the step
+fails and a recorded default, when there is one, stands.
+
 An entry's `fetchLatestFrom` **MUST** name the same package as the band that
 covers its compiled-in `default` (§02.5). The two are one decision seen from
 either end: this step asks a package what its newest stable release is, and

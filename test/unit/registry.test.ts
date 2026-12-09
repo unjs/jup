@@ -101,6 +101,7 @@ const ENV_KEYS = [
   "JUP_REGISTRY_PNPM",
   "JUP_REGISTRY_NPM",
   "JUP_MINIMUM_RELEASE_AGE",
+  "JUP_ENABLE_PRERELEASES",
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -431,6 +432,44 @@ describe("fetchLatestStableVersion, npm (§04.6)", () => {
 
     expect(error.message).toBe(messages.cannotDownloadLatest("pnpm"));
     expect((error.cause as Error).message).toContain("HTTP 404");
+  });
+});
+
+describe("fetchLatestStableVersion when `latest` is a prerelease (§04.6)", () => {
+  it("resolves the newest stable release instead of following the tag", async () => {
+    const { sri, hex } = sriFor("stable tarball bytes", "sha512");
+    const server = await startServer({
+      "/pnpm/latest": { name: "pnpm", version: "10.0.0-rc.1", dist: { integrity: sri } },
+      "/pnpm": {
+        versions: { "9.0.0": {}, "9.1.0": {}, "10.0.0-rc.1": {} },
+        "dist-tags": { latest: "10.0.0-rc.1", next: "10.0.0-rc.1" },
+      },
+      "/pnpm/9.1.0": { name: "pnpm", version: "9.1.0", dist: { integrity: sri } },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+
+    // The document `latest` points at is a prerelease, so it must not decide
+    // the default. The packument names 9.1.0 as the newest stable release.
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`9.1.0+sha512.${hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/pnpm/latest",
+      "/pnpm",
+      "/pnpm/9.1.0",
+    ]);
+  });
+
+  it("keeps following the tag when JUP_ENABLE_PRERELEASES=1", async () => {
+    const { sri, hex } = sriFor("prerelease tarball bytes", "sha512");
+    const server = await startServer({
+      "/pnpm/latest": { name: "pnpm", version: "10.0.0-rc.1", dist: { integrity: sri } },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+    process.env.JUP_ENABLE_PRERELEASES = "1";
+
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`10.0.0-rc.1+sha512.${hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/pnpm/latest"]);
   });
 });
 

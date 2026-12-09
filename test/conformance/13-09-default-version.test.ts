@@ -264,6 +264,41 @@ describe("§13.9 default version and last-known-good", () => {
     expect(existsSync(join(fixture.home, "lastKnownGood.json"))).toBe(true);
   });
 
+  it("a default never adopts a prerelease `latest` tag (§04.6)", async () => {
+    // The shape #28 reports: the registry's `latest` moves to a prerelease
+    // while the stable line stays where it was. A default with no pin must
+    // resolve the newest stable release, not whatever `latest` names.
+    const scoped = new MockRegistry();
+    await scoped.start();
+    try {
+      for (const version of ["9.0.0", "9.1.2"]) {
+        scoped.publish("pnpm", version, packageManagerTarball("pnpm", version), {
+          distTags: { latest: version },
+        });
+      }
+      scoped.publish("pnpm", "10.0.0-rc.1", packageManagerTarball("pnpm", "10.0.0-rc.1"), {
+        distTags: { latest: "10.0.0-rc.1", next: "10.0.0-rc.1" },
+      });
+
+      const fixture = createFixture({});
+      const result = await run(["pnpm", "--version"], {
+        ...fixture,
+        registry: scoped,
+        env: {
+          COREPACK_INTEGRITY_KEYS: scoped.trustStore(),
+          COREPACK_DEFAULT_TO_LATEST: "1",
+          CI: undefined,
+        },
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("9.1.2\n");
+      expect(lastKnownGood(fixture).pnpm).toMatch(/^9\.1\.2/);
+    } finally {
+      await scoped.stop();
+    }
+  });
+
   /* ---------------------------------------------------------------- *
    * §04.6 — the recorded default's TTL
    * ---------------------------------------------------------------- */

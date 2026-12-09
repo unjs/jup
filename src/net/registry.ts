@@ -320,6 +320,19 @@ export async function fetchAvailableVersions(spec: RegistrySpec): Promise<string
   return keysOrValues(body?.versions);
 }
 
+/**
+ * §04.6 — the newest stable version a packument lists.
+ *
+ * Used only when the registry's `latest` tag points at a prerelease: the tag is
+ * a channel the publisher controls, and a default with no pin must not adopt a
+ * prerelease just because the channel moved. `rcompare` sorts unparseable keys
+ * below every parseable one, so a stray key cannot win here.
+ */
+async function fetchHighestStableVersion(spec: RegistrySpec): Promise<string | undefined> {
+  const versions = await fetchAvailableVersions(spec);
+  return versions.filter((version) => !isPrerelease(version)).sort(rcompare)[0];
+}
+
 export async function fetchAvailableTags(spec: RegistrySpec): Promise<Record<string, string>> {
   const body = asRecord(await npmGetJson(spec.package, spec));
   return stringMap(body?.["dist-tags"]);
@@ -371,12 +384,33 @@ export async function fetchLatestStableVersion(
     // the variable is read at all.
     const gated = options.releaseAgeGate !== false && minimumReleaseAge() !== undefined;
     const selector = gated ? await capToReleaseAge(spec, undefined) : "latest";
-    const metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
-    const version = asString(metadata?.version);
+    let metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
+    let version = asString(metadata?.version);
     if (version === undefined) {
       throw new Error(
         `${spec.package} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
       );
+    }
+
+    // §04.6 — `latest` is a tag the registry chooses, not a promise that its
+    // target is stable. A publisher can (and node's `node-linux-x64` did) point
+    // `latest` at a prerelease; a default with no pin must not install one
+    // unless the user opted in, the same rule §04.1 applies to ranges.
+    if (!gated && !envFlag(ENV.ENABLE_PRERELEASES) && isPrerelease(version)) {
+      const stableVersion = await fetchHighestStableVersion(spec);
+      if (stableVersion === undefined) {
+        throw new Error(
+          `${spec.package} publishes no stable release; set JUP_ENABLE_PRERELEASES=1 to allow a prerelease`,
+        );
+      }
+
+      metadata = asRecord(await npmGetJson(`${spec.package}/${stableVersion}`, spec));
+      version = asString(metadata?.version);
+      if (version === undefined) {
+        throw new Error(
+          `${spec.package}@${stableVersion} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
+        );
+      }
     }
 
     // §04.6 — a per-host package manager's `fetchLatestFrom` names its
