@@ -18,7 +18,7 @@ import { advisory, messages, networkError, redactUserinfo, UsageError } from "..
 import { assertSafeArtifactUrl, httpGetJson } from "./http.ts";
 import { parseSri, shouldSkipIntegrityCheck } from "../verify/integrity.ts";
 import { registryTrustFor, registryVariableFor, resolveRegistry } from "./npmrc.ts";
-import { isPrerelease, rcompare } from "../version/semver.ts";
+import { isPrerelease, isValidVersion, rcompare } from "../version/semver.ts";
 import { verifySignatureWithRefresh } from "../verify/trust.ts";
 import type { NpmRegistrySpec, RegistrySignature, RegistrySpec } from "../types.ts";
 
@@ -279,8 +279,9 @@ export async function fetchResolvableVersions(spec: RegistrySpec): Promise<Versi
  * Returns `version` untouched, and makes **no request**, when the gate is off.
  *
  * @param version The tag's target, or `undefined` to mean "the newest eligible
- * stable release" — §04.6's `latest`, where the target is not yet known and
- * asking for it would cost a request this can answer from the same document.
+ * stable release" (or newest eligible release when `JUP_ENABLE_PRERELEASES=1`)
+ * — §04.6's `latest`, where the target is not yet known and asking for it would
+ * cost a request this can answer from the same document.
  */
 export async function capToReleaseAge(
   spec: RegistrySpec,
@@ -297,12 +298,15 @@ export async function capToReleaseAge(
   }
 
   // §04.1 — a prerelease is never chosen implicitly unless the thing being
-  // capped is itself one (`yarn@canary` stays on the canary line).
-  const wantsPrereleases = version !== undefined && isPrerelease(version);
+  // capped is itself one (`yarn@canary` stays on the canary line), or
+  // `JUP_ENABLE_PRERELEASES=1` is set on §04.6's default (`latest`) lookup.
+  const wantsPrereleases =
+    version === undefined ? envFlag(ENV.ENABLE_PRERELEASES) : isPrerelease(version);
 
   const capped = candidates.versions
     .filter(
       (candidate) =>
+        isValidVersion(candidate) &&
         (wantsPrereleases || !isPrerelease(candidate)) &&
         (version === undefined || rcompare(candidate, version) >= 0),
     )
@@ -345,6 +349,27 @@ export interface LatestOptions {
   releaseAgeGate?: boolean;
 }
 
+async function fetchVersionMetadata(
+  spec: RegistrySpec,
+  selector: string,
+  registryUrl: string,
+  expectedVersion?: string,
+): Promise<{ metadata: Record<string, unknown>; version: string }> {
+  const metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
+  const version = asString(metadata?.version);
+  if (metadata === undefined || version === undefined) {
+    throw new Error(
+      `${spec.package} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
+    );
+  }
+  if (expectedVersion !== undefined && version !== expectedVersion) {
+    throw new Error(
+      `${spec.package} metadata from ${redactUserinfo(registryUrl)} returned version ${version} instead of ${expectedVersion}; this registry may not be npm-compatible`,
+    );
+  }
+  return { metadata, version };
+}
+
 /**
  * §04.6 — reads `{registry}/{package}/latest` and returns a hash-bearing
  * reference. Any failure is re-thrown wrapped in
@@ -362,8 +387,9 @@ export async function fetchLatestStableVersion(
     //
     // §04.1 — with the gate on it cannot be: the age of what `latest` points
     // at is only in the packument, so the selector becomes the newest eligible
-    // stable release instead. That costs one extra request, and only while the
-    // gate is set. (Taking the eligible semver maximum rather than capping at
+    // stable release (or newest eligible release when `JUP_ENABLE_PRERELEASES=1`)
+    // instead. That costs one extra request, and only while the gate is set.
+    // (Taking the eligible semver maximum rather than capping at
     // `dist-tags.latest` is the same choice the release-age gate was decided on
     // here — §04.1 step 6 unions bands, a dist-tag names one.)
     //
@@ -371,12 +397,21 @@ export async function fetchLatestStableVersion(
     // the variable is read at all.
     const gated = options.releaseAgeGate !== false && minimumReleaseAge() !== undefined;
     const selector = gated ? await capToReleaseAge(spec, undefined) : "latest";
-    const metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
-    const version = asString(metadata?.version);
-    if (version === undefined) {
-      throw new Error(
-        `${spec.package} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
-      );
+    let { metadata, version } = await fetchVersionMetadata(spec, selector, registryUrl);
+
+    // §04.6 — `latest` can point at a prerelease even though this resolves the
+    // *stable* default. Fall back to the highest stable release in the
+    // packument, unless the user explicitly opted into prereleases.
+    if (selector === "latest" && !envFlag(ENV.ENABLE_PRERELEASES) && isPrerelease(version)) {
+      const stable = (await fetchAvailableVersions(spec))
+        .filter((candidate) => isValidVersion(candidate) && !isPrerelease(candidate))
+        .sort(rcompare)[0];
+      if (stable === undefined) {
+        throw new Error(
+          `${spec.package} has no stable release: its latest version ${version} is a prerelease; set JUP_ENABLE_PRERELEASES=1 to allow prereleases`,
+        );
+      }
+      ({ metadata, version } = await fetchVersionMetadata(spec, stable, registryUrl, stable));
     }
 
     // §04.6 — a per-host package manager's `fetchLatestFrom` names its

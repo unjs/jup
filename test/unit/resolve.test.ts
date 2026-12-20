@@ -908,6 +908,52 @@ describe("getDefaultVersion (§04.6)", () => {
       expect(readLastKnownGoodFile()).toEqual({ deno: "2.9.5+sha512.wrong" });
     },
   );
+
+  it("records the stable fallback in lastKnownGood.json when `latest` is a prerelease", async () => {
+    const npm = await startServer({
+      "/@yarnpkg/cli-dist/latest": {
+        version: "5.0.0-alpha.0",
+        dist: { shasum: "aaaaaaaa" },
+      },
+      "/@yarnpkg/cli-dist": {
+        versions: { "4.9.0": {}, "5.0.0-alpha.0": {} },
+        "dist-tags": { latest: "5.0.0-alpha.0" },
+      },
+      "/@yarnpkg/cli-dist/4.9.0": {
+        version: "4.9.0",
+        dist: { shasum: "deadbeef" },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = npm.origin;
+
+    await expect(getDefaultVersion("yarn")).resolves.toBe("4.9.0+sha1.deadbeef");
+    expect(npm.requests).toEqual([
+      "/@yarnpkg/cli-dist/latest",
+      "/@yarnpkg/cli-dist",
+      "/@yarnpkg/cli-dist/4.9.0",
+    ]);
+    expect(readLastKnownGoodFile()).toEqual({ yarn: "4.9.0+sha1.deadbeef" });
+  });
+
+  it("keeps a stale recorded default when `latest` is a prerelease and no stable release exists", async () => {
+    const npm = await startServer({
+      "/@yarnpkg/cli-dist/latest": {
+        version: "5.0.0-alpha.0",
+        dist: { shasum: "aaaaaaaa" },
+      },
+      "/@yarnpkg/cli-dist": {
+        versions: { "5.0.0-alpha.0": {} },
+        "dist-tags": { latest: "5.0.0-alpha.0" },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = npm.origin;
+    seedLastKnownGood({ yarn: "4.8.0" }, { yarn: Date.now() - DEFAULT_TTL_MS - 1 });
+
+    await expect(getDefaultVersion("yarn")).resolves.toBe("4.8.0");
+    expect(npm.requests).toEqual(["/@yarnpkg/cli-dist/latest", "/@yarnpkg/cli-dist"]);
+    expect(readLastKnownGoodFile()).toEqual({ yarn: "4.8.0" });
+    expect(readStamps().yarn).toBeLessThan(Date.now() - DEFAULT_TTL_MS);
+  });
 });
 
 /* ------------------------------------------------------------------ *
