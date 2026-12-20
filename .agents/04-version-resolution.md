@@ -473,8 +473,12 @@ bump can still advance such an entry, within its major, and it stays pinned.
 
 * **npm** — `GET {registry}/{package}/latest`, verify the signature over that
   version's metadata unless verification is disabled, then return a hash-bearing
-  reference from `dist.integrity` (or `dist.shasum` on a legacy registry).
-* **npm, per-host entry** — the same request, returning the **bare version**.
+  reference from `dist.integrity` (or `dist.shasum` on a legacy registry). If
+  `latest` points at a prerelease and `JUP_ENABLE_PRERELEASES` is not `1`, jup
+  falls back by reading the packument (`GET {registry}/{package}`), selecting
+  the highest valid stable release, and fetching its version metadata
+  (`GET {registry}/{package}/{version}`); if none exists, the lookup fails.
+* **npm, per-host entry** — the same lookup, returning the **bare version**.
   `fetchLatestFrom` names the *launcher* package, so everything in its `dist`
   describes a tarball that is never downloaded; pinning it would compare a
   launcher's digest against the artifact's bytes. The artifact's own signature is
@@ -492,9 +496,12 @@ silently defaults to a different major from the one a transparent command
 (below) or an offline run would use. `test/unit/config.test.ts` sweeps this.
 
 `JUP_MINIMUM_RELEASE_AGE` applies here as it does to any tag — for a table
-entry. The one caller that opts out is §09.13, which asks the same function for
-jup's own newest release. With no recorded entry to fall back on, failure in the
-npm path is rethrown wrapped in the message naming both escape hatches (§12).
+entry. When the gate is set, jup skips `/latest` and selects the newest eligible
+release from the full packument instead, excluding prereleases unless
+`JUP_ENABLE_PRERELEASES=1`. The one caller that opts out is §09.13, which asks
+the same function for jup's own newest release. With no recorded entry to fall
+back on, failure in the npm path is rethrown wrapped in the message naming both
+escape hatches (§12).
 
 ### Transparent-command fallback
 

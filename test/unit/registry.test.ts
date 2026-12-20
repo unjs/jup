@@ -101,6 +101,7 @@ const ENV_KEYS = [
   "JUP_REGISTRY_PNPM",
   "JUP_REGISTRY_NPM",
   "JUP_MINIMUM_RELEASE_AGE",
+  "JUP_ENABLE_PRERELEASES",
 ] as const;
 
 let saved: Record<string, string | undefined>;
@@ -1241,6 +1242,11 @@ describe("capToReleaseAge (§04.1 step 3)", () => {
 
     expect(await capToReleaseAge(npm("pnpm"), "9.2.0")).toBe("9.0.0");
     expect(await capToReleaseAge(npm("pnpm"), "9.2.0-rc.9")).toBe("9.1.0-rc.1");
+
+    // Explicit stable tag capping ignores JUP_ENABLE_PRERELEASES=1; only the
+    // untargeted (`latest`) default lookup honours it.
+    process.env.JUP_ENABLE_PRERELEASES = "1";
+    expect(await capToReleaseAge(npm("pnpm"), "9.2.0")).toBe("9.0.0");
   });
 
   it("refuses when the source publishes no release dates", async () => {
@@ -1268,6 +1274,189 @@ describe("capToReleaseAge (§04.1 step 3)", () => {
     expect(error).toBeInstanceOf(UsageError);
     expect(error.message).toBe("No release of pnpm is old enough for JUP_MINIMUM_RELEASE_AGE=24");
   });
+
+  it("ignores malformed version keys", async () => {
+    const server = await startServer({
+      "/pnpm": datedPackument({ "9.10.0-rc.1": 100, "../other/1.0.0": 100 }),
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.JUP_MINIMUM_RELEASE_AGE = "24";
+
+    const error = await rejection(capToReleaseAge(npm("pnpm"), undefined));
+    expect(error.message).toBe("No release of pnpm is old enough for JUP_MINIMUM_RELEASE_AGE=24");
+  });
+});
+
+describe("fetchLatestStableVersion when `latest` is a prerelease (§04.6)", () => {
+  it("falls back to the highest stable release in the packument", async () => {
+    const prerelease = sriFor("prerelease bytes", "sha512");
+    const stable = sriFor("stable bytes", "sha512");
+    const server = await startServer({
+      "/pnpm": {
+        name: "pnpm",
+        "dist-tags": { latest: "10.0.0-alpha.0" },
+        versions: {
+          "9.9.0": { name: "pnpm", version: "9.9.0" },
+          "9.10.0": { name: "pnpm", version: "9.10.0" },
+          "10.0.0-alpha.0": { name: "pnpm", version: "10.0.0-alpha.0" },
+        },
+      },
+      "/pnpm/latest": {
+        name: "pnpm",
+        version: "10.0.0-alpha.0",
+        dist: { integrity: prerelease.sri },
+      },
+      "/pnpm/9.10.0": {
+        name: "pnpm",
+        version: "9.10.0",
+        dist: { integrity: stable.sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`9.10.0+sha512.${stable.hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/pnpm/latest",
+      "/pnpm",
+      "/pnpm/9.10.0",
+    ]);
+  });
+
+  it("keeps the prerelease when JUP_ENABLE_PRERELEASES=1", async () => {
+    const { sri, hex } = sriFor("tarball bytes", "sha512");
+    const server = await startServer({
+      "/pnpm/latest": {
+        name: "pnpm",
+        version: "10.0.0-alpha.0",
+        dist: { integrity: sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+    process.env.JUP_ENABLE_PRERELEASES = "1";
+
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`10.0.0-alpha.0+sha512.${hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/pnpm/latest"]);
+  });
+
+  it("refuses when no valid stable release exists, ignoring malformed version keys", async () => {
+    const server = await startServer({
+      "/pnpm": {
+        name: "pnpm",
+        "dist-tags": { latest: "10.0.0-alpha.0" },
+        versions: {
+          "10.0.0-alpha.0": { name: "pnpm", version: "10.0.0-alpha.0" },
+          "../other/1.0.0": { name: "pnpm", version: "1.0.0" },
+          foo: { name: "pnpm", version: "1.0.0" },
+        },
+      },
+      "/pnpm/latest": { name: "pnpm", version: "10.0.0-alpha.0" },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    const error = await rejection(fetchLatestStableVersion(npm("pnpm")));
+    expect(error.message).toBe(messages.cannotDownloadLatest("pnpm"));
+    expect((error.cause as Error).message).toBe(
+      "pnpm has no stable release: its latest version 10.0.0-alpha.0 is a prerelease; set JUP_ENABLE_PRERELEASES=1 to allow prereleases",
+    );
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/pnpm/latest", "/pnpm"]);
+  });
+
+  it("verifies trust for the selected stable release", async () => {
+    const pair = keypair();
+    const prerelease = sriFor("prerelease bytes", "sha512");
+    const stable = sriFor("stable bytes", "sha512");
+    const signature = sign(
+      "sha256",
+      Buffer.from(`pnpm@9.10.0:${stable.sri}`, "utf8"),
+      pair.privateKey,
+    );
+    const server = await startServer({
+      "/pnpm": {
+        name: "pnpm",
+        "dist-tags": { latest: "10.0.0-alpha.0" },
+        versions: {
+          "9.10.0": { name: "pnpm", version: "9.10.0" },
+          "10.0.0-alpha.0": { name: "pnpm", version: "10.0.0-alpha.0" },
+        },
+      },
+      "/pnpm/latest": {
+        name: "pnpm",
+        version: "10.0.0-alpha.0",
+        dist: { integrity: prerelease.sri },
+      },
+      "/pnpm/9.10.0": {
+        name: "pnpm",
+        version: "9.10.0",
+        dist: {
+          integrity: stable.sri,
+          signatures: [{ keyid: pair.keyid, sig: signature.toString("base64") }],
+        },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = JSON.stringify({ npm: [trustedKey(pair)] });
+    process.env.JUP_REQUIRE_SIGNATURES = "1";
+
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`9.10.0+sha512.${stable.hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/pnpm/latest",
+      "/pnpm",
+      "/pnpm/9.10.0",
+    ]);
+  });
+
+  it("reports registry metadata without a version when falling back", async () => {
+    const server = await startServer({
+      "/pnpm": {
+        name: "pnpm",
+        "dist-tags": { latest: "10.0.0-alpha.0" },
+        versions: {
+          "9.10.0": { name: "pnpm", version: "9.10.0" },
+          "10.0.0-alpha.0": { name: "pnpm", version: "10.0.0-alpha.0" },
+        },
+      },
+      "/pnpm/latest": { name: "pnpm", version: "10.0.0-alpha.0" },
+      "/pnpm/9.10.0": { name: "pnpm" },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    const error = await rejection(fetchLatestStableVersion(npm("pnpm")));
+    expect(error.message).toBe(messages.cannotDownloadLatest("pnpm"));
+    expect((error.cause as Error).message).toBe(
+      `pnpm metadata from ${server.origin} has no "version" field; this registry may not be npm-compatible`,
+    );
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/pnpm/latest",
+      "/pnpm",
+      "/pnpm/9.10.0",
+    ]);
+  });
+
+  it("returns the bare stable version for a per-host entry", async () => {
+    const server = await startServer({
+      "/node": {
+        name: "node",
+        "dist-tags": { latest: "27.0.0-alpha.0" },
+        versions: {
+          "26.9.0": { name: "node", version: "26.9.0" },
+          "26.13.0": { name: "node", version: "26.13.0" },
+          "27.0.0-alpha.0": { name: "node", version: "27.0.0-alpha.0" },
+        },
+      },
+      "/node/latest": { name: "node", version: "27.0.0-alpha.0" },
+      "/node/26.13.0": { name: "node", version: "26.13.0" },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    expect(await fetchLatestStableVersion(DEFINITIONS.node!.fetchLatestFrom)).toBe("26.13.0");
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/node/latest",
+      "/node",
+      "/node/26.13.0",
+    ]);
+  });
 });
 
 describe("fetchLatestStableVersion under the gate (§04.1, §04.6)", () => {
@@ -1288,6 +1477,28 @@ describe("fetchLatestStableVersion under the gate (§04.1, §04.6)", () => {
     expect(server.requests.map((request) => request.url)).toStrictEqual(["/pnpm", "/pnpm/9.1.0"]);
     expect(server.requests[0]!.headers.accept).toBe(NPM_FULL_ACCEPT_HEADER);
     expect(server.requests[1]!.headers.accept).toBe(NPM_ACCEPT_HEADER);
+  });
+
+  it("selects an eligible prerelease under the gate when JUP_ENABLE_PRERELEASES=1", async () => {
+    const { sri, hex } = sriFor("tarball bytes", "sha512");
+    const server = await startServer({
+      "/pnpm": datedPackument({ "9.9.0": 500, "9.10.0": 100, "10.0.0-alpha.0": 100 }),
+      "/pnpm/10.0.0-alpha.0": {
+        name: "pnpm",
+        version: "10.0.0-alpha.0",
+        dist: { integrity: sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+    process.env.JUP_MINIMUM_RELEASE_AGE = "24";
+    process.env.JUP_ENABLE_PRERELEASES = "1";
+
+    expect(await fetchLatestStableVersion(npm("pnpm"))).toBe(`10.0.0-alpha.0+sha512.${hex}`);
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/pnpm",
+      "/pnpm/10.0.0-alpha.0",
+    ]);
   });
 
   it("still asks for `latest` in one request while the gate is off", async () => {
