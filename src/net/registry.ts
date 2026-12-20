@@ -353,12 +353,18 @@ async function fetchVersionMetadata(
   spec: RegistrySpec,
   selector: string,
   registryUrl: string,
+  expectedVersion?: string,
 ): Promise<{ metadata: Record<string, unknown>; version: string }> {
   const metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
   const version = asString(metadata?.version);
   if (metadata === undefined || version === undefined) {
     throw new Error(
       `${spec.package} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
+    );
+  }
+  if (expectedVersion !== undefined && version !== expectedVersion) {
+    throw new Error(
+      `${spec.package} metadata from ${redactUserinfo(registryUrl)} returned version ${version} instead of ${expectedVersion}; this registry may not be npm-compatible`,
     );
   }
   return { metadata, version };
@@ -405,7 +411,7 @@ export async function fetchLatestStableVersion(
           `${spec.package} has no stable release: its latest version ${version} is a prerelease; set JUP_ENABLE_PRERELEASES=1 to allow prereleases`,
         );
       }
-      ({ metadata, version } = await fetchVersionMetadata(spec, stable, registryUrl));
+      ({ metadata, version } = await fetchVersionMetadata(spec, stable, registryUrl, stable));
     }
 
     // §04.6 — a per-host package manager's `fetchLatestFrom` names its

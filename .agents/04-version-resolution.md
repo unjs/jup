@@ -477,7 +477,8 @@ bump can still advance such an entry, within its major, and it stays pinned.
   `latest` points at a prerelease and `JUP_ENABLE_PRERELEASES` is not `1`, jup
   falls back by reading the packument (`GET {registry}/{package}`), selecting
   the highest valid stable release, and fetching its version metadata
-  (`GET {registry}/{package}/{version}`); if none exists, the lookup fails.
+  (`GET {registry}/{package}/{version}`), rejecting metadata whose `version`
+  does not match the selected release; if none exists, the lookup fails.
 * **npm, per-host entry** — the same lookup, returning the **bare version**.
   `fetchLatestFrom` names the *launcher* package, so everything in its `dist`
   describes a tarball that is never downloaded; pinning it would compare a

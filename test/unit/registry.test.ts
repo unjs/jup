@@ -1434,6 +1434,33 @@ describe("fetchLatestStableVersion when `latest` is a prerelease (§04.6)", () =
     ]);
   });
 
+  it("refuses metadata whose version does not match the selected stable release", async () => {
+    const server = await startServer({
+      "/node": {
+        name: "node",
+        "dist-tags": { latest: "27.0.0-alpha.0" },
+        versions: {
+          "26.13.0": { name: "node", version: "26.13.0" },
+          "27.0.0-alpha.0": { name: "node", version: "27.0.0-alpha.0" },
+        },
+      },
+      "/node/latest": { name: "node", version: "27.0.0-alpha.0" },
+      "/node/26.13.0": { name: "node", version: "27.0.0-alpha.0" },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    const error = await rejection(fetchLatestStableVersion(DEFINITIONS.node!.fetchLatestFrom));
+    expect(error.message).toBe(messages.cannotDownloadLatest("node"));
+    expect((error.cause as Error).message).toBe(
+      `node metadata from ${server.origin} returned version 27.0.0-alpha.0 instead of 26.13.0; this registry may not be npm-compatible`,
+    );
+    expect(server.requests.map((request) => request.url)).toStrictEqual([
+      "/node/latest",
+      "/node",
+      "/node/26.13.0",
+    ]);
+  });
+
   it("returns the bare stable version for a per-host entry", async () => {
     const server = await startServer({
       "/node": {
