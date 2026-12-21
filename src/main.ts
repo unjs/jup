@@ -171,7 +171,7 @@ export async function runProxy(
           // is precisely §12.2's name-only "unsupported specification" case.
           reference: () => Promise.reject(new UsageError(messages.unsupportedSpec(binaryName))),
         }
-      : { name, reference: () => fallbackReference(name, transparent, specResult) };
+      : { name, reference: () => fallbackReference(name, transparent, specResult, cwd) };
 
   // §03.6 — auto-pin runs *before* reconciliation, and only here: it is a proxy
   // -mode-only behaviour, so `reconcile` deliberately leaves it to this caller.
@@ -402,9 +402,10 @@ async function fallbackReference(
   name: string,
   transparent: boolean,
   project: ProjectSpec,
+  cwd: string,
 ): Promise<string> {
   const { getFallbackLocator } = await import("./version/resolve.ts");
-  return await getFallbackLocator(name, { transparent, project }).reference();
+  return await getFallbackLocator(name, { transparent, project, cwd }).reference();
 }
 
 /**

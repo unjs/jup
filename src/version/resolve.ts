@@ -19,7 +19,9 @@ import {
   readLastKnownGood,
   recordLastKnownGood,
 } from "../cache/store.ts";
+import { readKnownResolution, usesLockfile } from "../project/lockfile.ts";
 import { readDeclaredFormat } from "../project/lockfile-format.ts";
+import { findProjectSpec } from "../project/manifest.ts";
 import { debugNote } from "../utils/log.ts";
 import type { Spec, LazyResolvedSpec, ProjectSpec, ResolvedSpec } from "../types.ts";
 
@@ -286,7 +288,7 @@ function healRecordedDefault(name: string, lkg: Record<string, string>): string 
  */
 export function getFallbackLocator(
   name: string,
-  options: { transparent: boolean; project?: ProjectSpec },
+  options: { transparent: boolean; project?: ProjectSpec; cwd?: string },
 ): LazyResolvedSpec {
   // Table lookups are pure, so doing this eagerly costs nothing; everything
   // that touches the disk or the network stays inside the thunk.
@@ -313,11 +315,83 @@ export function getFallbackLocator(
       ? undefined
       : dirname(options.project.target);
 
+  const runtimeDir = options.transparent ? undefined : options.cwd;
+
   return {
     name,
     reference: async () =>
-      (await inferredDefaultVersion(name, projectDir)) ?? (await getDefaultVersion(name)),
+      (await inferredDefaultVersion(name, projectDir)) ??
+      (await runtimeCompatibleDefaultVersion(name, runtimeDir)) ??
+      (await getDefaultVersion(name)),
   };
+}
+
+/**
+ * §04.6 — when unpinned `npm` runs in a project that pins its Node runtime,
+ * pick the newest npm release whose `engines.node` accepts that Node version.
+ *
+ * Sits ahead of `getDefaultVersion`, like {@link inferredDefaultVersion}: the
+ * choice depends on the project's pinned runtime, so it applies regardless of
+ * `JUP_DEFAULT_TO_LATEST` and neither reads nor writes `lastKnownGood.json`.
+ */
+async function runtimeCompatibleDefaultVersion(
+  name: string,
+  cwd: string | undefined,
+): Promise<string | null> {
+  if (name !== "npm" || cwd === undefined) return null;
+  if (envDisabled(ENV.ENABLE_PROJECT_SPEC)) return null;
+
+  const nodeVersion = await pinnedNodeVersion(cwd);
+  if (nodeVersion === undefined) return null;
+
+  const definition = getDefinition(name);
+  if (definition === undefined) return null;
+
+  const { fetchLatestStableVersion } = await loadRegistry();
+  const reference = await fetchLatestStableVersion(definition.fetchLatestFrom, { nodeVersion });
+  debugNote(
+    `selected ${name}@${reference} compatible with Node.js ${nodeVersion} without recording it as the global default`,
+  );
+  return reference;
+}
+
+/**
+ * §04.6 — the Node version a project pins, for choosing a compatible npm.
+ *
+ * Mirrors §04.4's resolution order (`jup.lock` / memo, then `resolveSpec`) so a
+ * ranged runtime pin resolves to the same Node version `jup node` runs. Best
+ * effort: an unreadable or unresolvable runtime pin falls through to the global
+ * default rather than failing an npm invocation.
+ */
+async function pinnedNodeVersion(cwd: string): Promise<string | undefined> {
+  try {
+    const runtime = findProjectSpec(cwd, { projectSpecFlag: true, tool: "node" });
+    if (runtime.type !== "Found") return undefined;
+    if (runtime.devEngines !== undefined && runtime.devEngines.version === undefined) {
+      return undefined;
+    }
+
+    const spec = runtime.getSpec({ requireVersion: false });
+    if (spec.name !== "node") return undefined;
+
+    const known = usesLockfile(spec)
+      ? readKnownResolution(dirname(runtime.target), spec)
+      : { locator: null, cached: null };
+    const locator =
+      known.locator ??
+      (await resolveSpec(spec, { allowTags: true }).catch((error: unknown) => {
+        if (known.cached !== null && !(error instanceof UsageError)) return known.cached.locator;
+        throw error;
+      })) ??
+      known.cached?.locator ??
+      null;
+    return locator === null ? undefined : parse(locator.reference)?.version;
+  } catch (error) {
+    debugNote(
+      `could not resolve the project's Node version for npm compatibility: ${String(error)}`,
+    );
+    return undefined;
+  }
 }
 
 /**

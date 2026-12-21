@@ -1322,3 +1322,154 @@ describe("fetchLatestStableVersion under the gate (§04.1, §04.6)", () => {
     expect(server.requests.map((request) => request.url)).toStrictEqual(["/pnpm/latest"]);
   });
 });
+
+describe("fetchLatestStableVersion with a pinned Node (§04.6)", () => {
+  const npmPackument = {
+    name: "npm",
+    versions: {
+      "10.9.4": { name: "npm", version: "10.9.4", engines: { node: "^18.17.0 || >=20.5.0" } },
+      "11.0.0": { name: "npm", version: "11.0.0", engines: { node: "^20.17.0 || >=22.9.0" } },
+      "12.2.2": {
+        name: "npm",
+        version: "12.2.2",
+        engines: { node: "^22.22.2 || ^24.15.0 || >=26.0.0" },
+      },
+    },
+  };
+
+  it("selects the highest stable release whose engines.node accepts the runtime", async () => {
+    const stable = sriFor("npm 11 bytes", "sha512");
+    const server = await startServer({
+      "/npm": npmPackument,
+      "/npm/11.0.0": {
+        name: "npm",
+        version: "11.0.0",
+        dist: { integrity: stable.sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+
+    expect(await fetchLatestStableVersion(npm("npm"), { nodeVersion: "22.21.1" })).toBe(
+      `11.0.0+sha512.${stable.hex}`,
+    );
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/npm", "/npm/11.0.0"]);
+  });
+
+  it("selects the newest compatible release when the latest line supports the runtime", async () => {
+    const latest = sriFor("npm 12 bytes", "sha512");
+    const server = await startServer({
+      "/npm": npmPackument,
+      "/npm/12.2.2": {
+        name: "npm",
+        version: "12.2.2",
+        dist: { integrity: latest.sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+
+    expect(await fetchLatestStableVersion(npm("npm"), { nodeVersion: "26.13.0" })).toBe(
+      `12.2.2+sha512.${latest.hex}`,
+    );
+  });
+
+  it("refuses when no release supports the runtime", async () => {
+    const server = await startServer({ "/npm": npmPackument });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    const error = await rejection(fetchLatestStableVersion(npm("npm"), { nodeVersion: "16.0.0" }));
+    expect(error.message).toBe(messages.cannotDownloadLatest("npm"));
+    expect((error.cause as Error).message).toBe(
+      "npm has no release compatible with Node.js 16.0.0",
+    );
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/npm"]);
+  });
+
+  it("ignores prereleases by default and malformed engines.node entries", async () => {
+    const stable = sriFor("npm 11 bytes", "sha512");
+    const server = await startServer({
+      "/npm": {
+        name: "npm",
+        versions: {
+          ...npmPackument.versions,
+          "11.1.0-alpha.0": {
+            name: "npm",
+            version: "11.1.0-alpha.0",
+            engines: { node: "^20.17.0 || >=22.9.0" },
+          },
+          "11.2.0": { name: "npm", version: "11.2.0", engines: { node: 22 } },
+          "11.3.0": { name: "npm", version: "11.3.0", engines: { node: "not-a-range" } },
+        },
+      },
+      "/npm/11.0.0": {
+        name: "npm",
+        version: "11.0.0",
+        dist: { integrity: stable.sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+
+    expect(await fetchLatestStableVersion(npm("npm"), { nodeVersion: "22.21.1" })).toBe(
+      `11.0.0+sha512.${stable.hex}`,
+    );
+  });
+
+  it("rejects a mismatched version returned for the selected release", async () => {
+    const server = await startServer({
+      "/npm": npmPackument,
+      "/npm/11.0.0": {
+        name: "npm",
+        version: "12.2.2",
+        dist: { shasum: "deadbeef" },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+
+    const error = await rejection(fetchLatestStableVersion(npm("npm"), { nodeVersion: "22.21.1" }));
+    expect(error.message).toBe(messages.cannotDownloadLatest("npm"));
+    expect((error.cause as Error).message).toContain("returned version 12.2.2 instead of 11.0.0");
+  });
+
+  it("refuses under the release-age gate when the packument has no time map", async () => {
+    const server = await startServer({ "/npm": npmPackument });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.JUP_MINIMUM_RELEASE_AGE = "24";
+
+    const error = await rejection(fetchLatestStableVersion(npm("npm"), { nodeVersion: "22.21.1" }));
+    expect(error.message).toBe(messages.cannotDownloadLatest("npm"));
+    expect((error.cause as Error).message).toBe(
+      `JUP_MINIMUM_RELEASE_AGE is set, but ${server.origin}/npm publishes no release dates, so the minimum age cannot be enforced there; pin an exact version, or set JUP_NPM_REGISTRY to an npm registry that serves this package manager`,
+    );
+  });
+
+  it("applies the release-age gate before choosing a compatible release", async () => {
+    const stable = sriFor("npm 11 bytes", "sha512");
+    const now = Date.now();
+    const server = await startServer({
+      "/npm": {
+        ...npmPackument,
+        time: {
+          "10.9.4": new Date(now - 500 * HOUR).toISOString(),
+          "11.0.0": new Date(now - 100 * HOUR).toISOString(),
+          "12.2.2": new Date(now - HOUR).toISOString(),
+        },
+      },
+      "/npm/11.0.0": {
+        name: "npm",
+        version: "11.0.0",
+        dist: { integrity: stable.sri },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    process.env.COREPACK_INTEGRITY_KEYS = "0";
+    process.env.JUP_MINIMUM_RELEASE_AGE = "24";
+
+    expect(await fetchLatestStableVersion(npm("npm"), { nodeVersion: "26.13.0" })).toBe(
+      `11.0.0+sha512.${stable.hex}`,
+    );
+    expect(server.requests[0]!.headers.accept).toBe(NPM_FULL_ACCEPT_HEADER);
+    expect(server.requests.map((request) => request.url)).toStrictEqual(["/npm", "/npm/11.0.0"]);
+  });
+});

@@ -18,7 +18,12 @@ import { advisory, messages, networkError, redactUserinfo, UsageError } from "..
 import { assertSafeArtifactUrl, httpGetJson } from "./http.ts";
 import { parseSri, shouldSkipIntegrityCheck } from "../verify/integrity.ts";
 import { registryTrustFor, registryVariableFor, resolveRegistry } from "./npmrc.ts";
-import { isPrerelease, rcompare } from "../version/semver.ts";
+import {
+  isPrerelease,
+  isValidVersion,
+  rcompare,
+  satisfiesWithPrereleases,
+} from "../version/semver.ts";
 import { verifySignatureWithRefresh } from "../verify/trust.ts";
 import type { NpmRegistrySpec, RegistrySignature, RegistrySpec } from "../types.ts";
 
@@ -343,6 +348,74 @@ export interface LatestOptions {
    * an exempt command must not fail on a value it would never have acted on.
    */
   releaseAgeGate?: boolean;
+
+  /**
+   * Select the highest release whose `engines.node` accepts this Node version.
+   *
+   * Used when an unpinned npm runs in a project that pins its Node runtime (§04.6).
+   */
+  nodeVersion?: string;
+}
+
+/** Absent `engines.node` imposes no constraint; a malformed one matches nothing. */
+function supportsNode(metadata: Record<string, unknown> | undefined, nodeVersion: string): boolean {
+  const engines = asRecord(metadata?.engines);
+  if (engines === undefined || !Object.hasOwn(engines, "node")) return true;
+  const range = engines.node;
+  if (range === undefined || range === null || range === "") return true;
+  if (typeof range !== "string") return false;
+  return satisfiesWithPrereleases(nodeVersion, range);
+}
+
+/**
+ * §04.6 — choose the newest npm release whose `engines.node` accepts the Node
+ * version the project pins.
+ *
+ * Reads the packument because `engines.node` is per release; the selected
+ * version's document is fetched separately for integrity and signatures.
+ */
+async function selectNodeCompatibleVersion(
+  spec: RegistrySpec,
+  nodeVersion: string,
+  releaseAge: number | undefined,
+): Promise<string> {
+  const registryUrl = registryUrlFor(spec);
+  const body = asRecord(
+    await npmGetJson(spec.package, spec, releaseAge === undefined ? undefined : { full: true }),
+  );
+  const versions = asRecord(body?.versions);
+  const times = releaseAge === undefined ? undefined : asRecord(body?.time);
+  if (releaseAge !== undefined && times === undefined) {
+    throw undatedSourceError(`${registryUrl}/${spec.package}`);
+  }
+
+  const cutoff = releaseAge === undefined ? Number.POSITIVE_INFINITY : Date.now() - releaseAge;
+  const wantsPrereleases = envFlag(ENV.ENABLE_PRERELEASES);
+  const compatible: string[] = [];
+  let heldBack = false;
+
+  for (const [version, metadata] of Object.entries(versions ?? {})) {
+    if (!isValidVersion(version)) continue;
+    if (!wantsPrereleases && isPrerelease(version)) continue;
+    if (!supportsNode(asRecord(metadata), nodeVersion)) continue;
+    if (releaseAge !== undefined) {
+      const published = Date.parse(asString(times?.[version]) ?? "");
+      if (!Number.isFinite(published)) continue;
+      if (published > cutoff) {
+        heldBack = true;
+        continue;
+      }
+    }
+    compatible.push(version);
+  }
+
+  if (compatible.length > 0) {
+    return compatible.sort(rcompare)[0]!;
+  }
+  if (heldBack) {
+    throw noEligibleReleaseError(spec.package);
+  }
+  throw new Error(`${spec.package} has no release compatible with Node.js ${nodeVersion}`);
 }
 
 /**
@@ -369,13 +442,24 @@ export async function fetchLatestStableVersion(
     //
     // `releaseAgeGate: false` is §09.13's exemption, and short-circuits before
     // the variable is read at all.
-    const gated = options.releaseAgeGate !== false && minimumReleaseAge() !== undefined;
-    const selector = gated ? await capToReleaseAge(spec, undefined) : "latest";
+    const releaseAge = options.releaseAgeGate === false ? undefined : minimumReleaseAge();
+    const selectedForNode =
+      options.nodeVersion === undefined
+        ? undefined
+        : await selectNodeCompatibleVersion(spec, options.nodeVersion, releaseAge);
+    const selector =
+      selectedForNode ??
+      (releaseAge !== undefined ? await capToReleaseAge(spec, undefined) : "latest");
     const metadata = asRecord(await npmGetJson(`${spec.package}/${selector}`, spec));
     const version = asString(metadata?.version);
     if (version === undefined) {
       throw new Error(
         `${spec.package} metadata from ${redactUserinfo(registryUrl)} has no "version" field; this registry may not be npm-compatible`,
+      );
+    }
+    if (selectedForNode !== undefined && version !== selectedForNode) {
+      throw new Error(
+        `${spec.package} metadata from ${redactUserinfo(registryUrl)} returned version ${version} instead of ${selectedForNode}; this registry may not be npm-compatible`,
       );
     }
 

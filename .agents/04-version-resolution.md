@@ -373,9 +373,11 @@ entry either one advances stays pinned.
 ## 4.6 Default version selection
 
 Consulted lazily, only when the project has no usable spec. Ahead of every step
-below sits one more question — whether the project's own lockfile names a single
-major, which "The format the project's lockfile is written in" answers — and
-where it does, that range is resolved and none of these steps is reached:
+below sit two project-scoped checks — whether the project's own lockfile names a
+single major ("The format the project's lockfile is written in"), and, for
+unpinned `npm`, whether the project pins a Node runtime whose version constrains
+`engines.node`. Where either answers, none of the global steps below is reached
+and nothing is recorded in `lastKnownGood.json`:
 
 ```
 0. lastKnownGood has an entry carrying a per-host digest → repair it in place
@@ -473,7 +475,13 @@ bump can still advance such an entry, within its major, and it stays pinned.
 
 * **npm** — `GET {registry}/{package}/latest`, verify the signature over that
   version's metadata unless verification is disabled, then return a hash-bearing
-  reference from `dist.integrity` (or `dist.shasum` on a legacy registry).
+  reference from `dist.integrity` (or `dist.shasum` on a legacy registry). When
+  unpinned `npm` runs in a project that pins a Node runtime (`devEngines.runtime`
+  or `.nvmrc`, resolved via §4.4's order), jup instead reads the npm packument
+  and selects the highest eligible release whose `engines.node` accepts that
+  Node version. That lookup applies with or without `JUP_DEFAULT_TO_LATEST=0`,
+  is skipped for transparent commands and `COREPACK_ENABLE_PROJECT_SPEC=0`, and
+  neither reads nor writes `lastKnownGood.json`.
 * **npm, per-host entry** — the same request, returning the **bare version**.
   `fetchLatestFrom` names the *launcher* package, so everything in its `dist`
   describes a tarball that is never downloaded; pinning it would compare a
