@@ -71,6 +71,8 @@ interface PublishedVersion {
    * of its releases serves.
    */
   time?: string;
+  /** Optional `engines` metadata (e.g. `{ node: "^20.17.0 || >=22.9.0" }`). */
+  engines?: Record<string, string>;
 }
 
 interface PublishedPackage {
@@ -190,20 +192,26 @@ export class MockRegistry {
     name: string,
     version: string,
     tarball: Uint8Array,
-    options?: { distTags?: Record<string, string>; time?: Date },
+    options?: {
+      distTags?: Record<string, string>;
+      time?: Date;
+      engines?: Record<string, string>;
+    },
   ): void {
     let entry = this.#packages.get(name);
     if (entry === undefined) {
       entry = { versions: new Map(), distTags: {} };
       this.#packages.set(name, entry);
     }
+    const existing = entry.versions.get(version);
     entry.versions.set(version, {
       tarball,
       integrity: sriOf(tarball),
       // §04.1 — republishing the same version keeps a time already recorded,
       // so `publish(v, …)` followed by `publish(v, …, {distTags})` (which is how
       // several rows set a dist-tag) does not silently undate it.
-      time: options?.time?.toISOString() ?? entry.versions.get(version)?.time,
+      time: options?.time?.toISOString() ?? existing?.time,
+      engines: options?.engines ?? existing?.engines,
     });
     Object.assign(entry.distTags, options?.distTags);
   }
@@ -380,7 +388,9 @@ export class MockRegistry {
       ];
     }
 
-    return { name, version, dist };
+    return published.engines === undefined
+      ? { name, version, dist }
+      : { name, version, engines: published.engines, dist };
   }
 
   #json(response: ServerResponse, body: unknown): void {

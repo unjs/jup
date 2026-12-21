@@ -89,6 +89,7 @@ const ENV_KEYS = [
   "COREPACK_HOME",
   "COREPACK_NPM_REGISTRY",
   "COREPACK_ENABLE_NETWORK",
+  "COREPACK_ENABLE_PROJECT_SPEC",
   "COREPACK_ENABLE_UNSAFE_CUSTOM_URLS",
   "COREPACK_DEFAULT_TO_LATEST",
   "COREPACK_INTEGRITY_KEYS",
@@ -1014,5 +1015,155 @@ describe("getFallbackLocator (§02.1)", () => {
     const locator = getFallbackLocator("cutlery", { transparent: true });
     const error = await rejection(locator.reference());
     expect(error.message).toBe(messages.unsupportedByBuild("cutlery"));
+  });
+});
+
+describe("npm default with a pinned Node runtime (§04.6)", () => {
+  const NPM_PACKUMENT = {
+    name: "npm",
+    versions: {
+      "11.0.0": {
+        name: "npm",
+        version: "11.0.0",
+        engines: { node: "^20.17.0 || >=22.9.0" },
+      },
+      "12.2.2": {
+        name: "npm",
+        version: "12.2.2",
+        engines: { node: "^22.22.2 || ^24.15.0 || >=26.0.0" },
+      },
+    },
+  };
+
+  async function serveNpm(): Promise<TestServer> {
+    const server = await startServer({
+      "/npm": NPM_PACKUMENT,
+      "/npm/11.0.0": {
+        name: "npm",
+        version: "11.0.0",
+        dist: { shasum: "deadbeef" },
+      },
+      "/npm/12.2.2": {
+        name: "npm",
+        version: "12.2.2",
+        dist: { shasum: "cafebabe" },
+      },
+    });
+    process.env.COREPACK_NPM_REGISTRY = server.origin;
+    return server;
+  }
+
+  function makeProject(manifest: unknown, nvmrc?: string): string {
+    const project = join(home, "project");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "package.json"), `${JSON.stringify(manifest)}\n`);
+    if (nvmrc !== undefined) {
+      writeFileSync(join(project, ".nvmrc"), `${nvmrc}\n`);
+    }
+    return project;
+  }
+
+  it("uses the project's devEngines.runtime pin and ignores a fresh global default", async () => {
+    await serveNpm();
+    seedLastKnownGood({ npm: "12.2.2" }, { npm: Date.now() });
+    const cwd = makeProject({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "22.21.1" } },
+    });
+
+    const locator = getFallbackLocator("npm", { transparent: false, cwd });
+    await expect(locator.reference()).resolves.toBe("11.0.0+sha1.deadbeef");
+    expect(readLastKnownGoodFile()).toEqual({ npm: "12.2.2" });
+    expect(readStamps().npm).toEqual(expect.any(Number));
+  });
+
+  it("applies even when COREPACK_DEFAULT_TO_LATEST=0", async () => {
+    await serveNpm();
+    process.env.COREPACK_DEFAULT_TO_LATEST = "0";
+    const cwd = makeProject({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "22.21.1" } },
+    });
+
+    const locator = getFallbackLocator("npm", { transparent: false, cwd });
+    await expect(locator.reference()).resolves.toBe("11.0.0+sha1.deadbeef");
+    expect(readLastKnownGoodFile()).toBeNull();
+  });
+
+  it("discovers a pinned Node from .nvmrc too", async () => {
+    await serveNpm();
+    const cwd = makeProject({ packageManager: "pnpm@10.20.0" }, "22.21.1");
+
+    const locator = getFallbackLocator("npm", { transparent: false, cwd });
+    await expect(locator.reference()).resolves.toBe("11.0.0+sha1.deadbeef");
+  });
+
+  it("resolves a ranged runtime pin through jup.lock", async () => {
+    const server = await serveNpm();
+    const cwd = makeProject({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "^22.0.0" } },
+    });
+    writeFileSync(
+      join(cwd, "jup.lock"),
+      `${JSON.stringify({ version: 1, resolutions: { "node@^22.0.0": { resolved: "22.21.1" } } })}\n`,
+    );
+
+    const locator = getFallbackLocator("npm", { transparent: false, cwd });
+    await expect(locator.reference()).resolves.toBe("11.0.0+sha1.deadbeef");
+    expect(server.requests).toEqual(["/npm", "/npm/11.0.0"]);
+  });
+
+  it("ignores non-Node runtime pins and versionless runtime declarations", async () => {
+    const server = await serveNpm();
+    seedLastKnownGood({ npm: "12.2.2" }, { npm: Date.now() });
+
+    const bunProject = makeProject({
+      devEngines: { runtime: { name: "bun", version: "1.2.0" } },
+    });
+    await expect(
+      getFallbackLocator("npm", { transparent: false, cwd: bunProject }).reference(),
+    ).resolves.toBe("12.2.2");
+
+    const versionless = makeProject({
+      devEngines: { runtime: { name: "node" } },
+    });
+    await expect(
+      getFallbackLocator("npm", { transparent: false, cwd: versionless }).reference(),
+    ).resolves.toBe("12.2.2");
+
+    expect(server.requests).toEqual([]);
+  });
+
+  it("skips the project's Node pin for transparent invocations and COREPACK_ENABLE_PROJECT_SPEC=0", async () => {
+    const server = await serveNpm();
+    seedLastKnownGood({ npm: "12.2.2" }, { npm: Date.now() });
+    const cwd = makeProject({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "22.21.1" } },
+    });
+
+    await expect(getFallbackLocator("npm", { transparent: true, cwd }).reference()).resolves.toBe(
+      "12.2.2",
+    );
+
+    process.env.COREPACK_ENABLE_PROJECT_SPEC = "0";
+    await expect(getFallbackLocator("npm", { transparent: false, cwd }).reference()).resolves.toBe(
+      "12.2.2",
+    );
+    expect(server.requests).toEqual([]);
+  });
+
+  it("does not fall back to a global default when no npm release supports the pinned Node", async () => {
+    await serveNpm();
+    seedLastKnownGood({ npm: "12.2.2" }, { npm: Date.now() });
+    const cwd = makeProject({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "16.0.0" } },
+    });
+
+    const locator = getFallbackLocator("npm", { transparent: false, cwd });
+    await expect(locator.reference()).rejects.toThrow(messages.cannotDownloadLatest("npm"));
+    expect(readLastKnownGoodFile()).toEqual({ npm: "12.2.2" });
   });
 });

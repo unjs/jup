@@ -360,3 +360,140 @@ describe("§13.9 default version and last-known-good", () => {
     expect(existsSync(join(fixture.home, "lastKnownGood.json"))).toBe(false);
   });
 });
+
+describe("§04.6 npm default with a pinned Node runtime", () => {
+  const npmRegistry = new MockRegistry();
+
+  beforeAll(async () => {
+    await npmRegistry.start();
+    npmRegistry.publish("npm", "10.9.4", packageManagerTarball("npm", "10.9.4"), {
+      engines: { node: "^18.17.0 || >=20.5.0" },
+    });
+    npmRegistry.publish("npm", "11.0.0", packageManagerTarball("npm", "11.0.0"), {
+      engines: { node: "^20.17.0 || >=22.9.0" },
+    });
+    npmRegistry.publish("npm", "12.2.2", packageManagerTarball("npm", "12.2.2"), {
+      distTags: { latest: "12.2.2" },
+      engines: { node: "^22.22.2 || ^24.15.0 || >=26.0.0" },
+    });
+  });
+
+  afterAll(async () => {
+    await npmRegistry.stop();
+  });
+
+  beforeEach(() => npmRegistry.reset());
+
+  function npmEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
+    return { COREPACK_INTEGRITY_KEYS: npmRegistry.trustStore(), CI: undefined, ...extra };
+  }
+
+  it.for(["0", "1"])(
+    "chooses the highest npm whose engines.node accepts the pinned Node (COREPACK_DEFAULT_TO_LATEST=%s)",
+    async (defaultToLatest) => {
+      const fixture = createFixture({
+        packageManager: "pnpm@10.20.0",
+        devEngines: { runtime: { name: "node", version: "22.21.1" } },
+      });
+
+      const result = await run(["npm", "--version"], {
+        ...fixture,
+        registry: npmRegistry,
+        env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: defaultToLatest }),
+      });
+
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).toBe("11.0.0\n");
+      expect(lastKnownGood(fixture).npm).toBeUndefined();
+    },
+  );
+
+  it("discovers the pinned Node from .nvmrc and keeps the global default untouched", async () => {
+    const fixture = createFixture({ packageManager: "pnpm@10.20.0" });
+    fixture.write(".nvmrc", "22.21.1\n");
+
+    const result = await run(["npm", "--version"], {
+      ...fixture,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: "1" }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("11.0.0\n");
+
+    const elsewhere = createFixture({ name: "other" });
+    const globalResult = await run(["npm", "--version"], {
+      ...elsewhere,
+      home: fixture.home,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: "1" }),
+    });
+
+    expect(globalResult.exitCode).toBe(0);
+    expect(globalResult.stdout).toBe("12.2.2\n");
+  });
+
+  it("resolves a ranged devEngines.runtime through jup.lock", async () => {
+    const fixture = createFixture({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "^22.0.0" } },
+    });
+    fixture.write(
+      "jup.lock",
+      `${JSON.stringify({ version: 1, resolutions: { "node@^22.0.0": { resolved: "22.21.1" } } })}\n`,
+    );
+
+    const result = await run(["npm", "--version"], {
+      ...fixture,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: "1" }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("11.0.0\n");
+  });
+
+  it("ignores non-Node runtime pins and global invocations", async () => {
+    const bunProject = createFixture({
+      devEngines: { runtime: { name: "bun", version: "1.2.0" } },
+    });
+    const bunResult = await run(["npm", "--version"], {
+      ...bunProject,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: "1" }),
+    });
+    expect(bunResult.exitCode).toBe(0);
+    expect(bunResult.stdout).toBe("12.2.2\n");
+
+    const nodeProject = createFixture({
+      packageManager: "pnpm@10.20.0",
+      devEngines: { runtime: { name: "node", version: "22.21.1" } },
+    });
+    const globalResult = await run(["npm", "install", "-g", "demo"], {
+      ...nodeProject,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_DEFAULT_TO_LATEST: "1" }),
+    });
+    expect(globalResult.exitCode).toBe(0);
+    expect(globalResult.stdout).toBe("npm@12.2.2 install -g demo\n");
+  });
+
+  it("commits the Node-compatible npm under COREPACK_ENABLE_AUTO_PIN=1", async () => {
+    const fixture = createFixture({
+      name: "demo",
+      devEngines: { runtime: { name: "node", version: "22.21.1" } },
+    });
+
+    const result = await run(["npm", "--version"], {
+      ...fixture,
+      registry: npmRegistry,
+      env: npmEnv({ COREPACK_ENABLE_AUTO_PIN: "1" }),
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toBe("11.0.0\n");
+    expect(JSON.stringify(fixture.json("package.json"))).toContain(
+      '"name":"npm","version":"11.0.0"',
+    );
+  });
+});
