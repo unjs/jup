@@ -206,23 +206,25 @@ export interface CachedResolution {
    * "degrade, never block" rule, applied to a project's own file.
    */
   expired: boolean;
+  /** Stamp from the same memo read, without re-reading or sampling another clock. */
+  expires?: number;
 }
 
-/**
- * §04.4 — the cached resolution in `<dir>/node_modules/.jup`, or `null`.
- *
- * Consulted only after the recorded file has said nothing: a committed decision
- * outranks a memo about what the registry answered yesterday, always.
- */
+/** §04.4 — read a memo, or use its optional pre-read value without another file read. */
 export function readCachedResolution(
   dir: string,
   descriptor: Spec,
   now = Date.now(),
+  cached?: CachedEntry | null,
 ): CachedResolution | null {
-  const hit = readCachedEntry(dir, descriptor, now);
+  const hit = cached === undefined ? readCachedEntry(dir, descriptor, now) : cached;
   if (hit === null) return null;
 
-  return { locator: locatorFor(descriptor, hit.entry), expired: hit.expired };
+  return {
+    locator: locatorFor(descriptor, hit.entry),
+    expired: hit.expired,
+    expires: hit.entry.expires,
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -311,6 +313,7 @@ export function readKnownResolution(
   dir: string,
   descriptor: Spec,
   now = Date.now(),
+  cached?: () => CachedResolution | null,
 ): KnownResolution {
   const recorded = readResolution(dir, descriptor);
   if (recorded !== null) return { locator: recorded, cached: null };
@@ -321,8 +324,8 @@ export function readKnownResolution(
   const declared = readDeclaredResolution(dir, descriptor);
   if (declared !== null) return { locator: declared, cached: null };
 
-  const cached = readCachedResolution(dir, descriptor, now);
-  return { locator: cached === null || cached.expired ? null : cached.locator, cached };
+  const entry = cached === undefined ? readCachedResolution(dir, descriptor, now) : cached();
+  return { locator: entry === null || entry.expired ? null : entry.locator, cached: entry };
 }
 
 /** The memo as the file holds it, for a caller that wants to *report* it. */

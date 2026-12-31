@@ -526,6 +526,7 @@ describe("the resolution cache — §04.4", () => {
     expect(readCachedResolution(dir, RANGE, now + 1000)).toEqual({
       locator: { name: "pnpm", reference: `11.1.2+${HASH}` },
       expired: false,
+      expires: now + CACHE_TTL_MS,
     });
     // Still returned once it ages out: an expired memo beats no answer when the
     // registry cannot be reached, and the caller decides what to do with it.
@@ -652,6 +653,7 @@ describe("readKnownResolution — §04.4's read order", () => {
     expect(known.cached).toEqual({
       locator: { ...LOCATOR, reference: `11.1.2+${HASH}` },
       expired: true,
+      expires: now + CACHE_TTL_MS,
     });
   });
 
@@ -682,5 +684,10 @@ describe("readKnownResolution — §04.4's read order", () => {
     writeResolution(dir, DECLARED, { name: "pnpm", reference: "12.3.4" }, HASH);
 
     expect(readKnownResolution(dir, DECLARED).locator?.reference).toBe("12.3.4");
+    expect(
+      readKnownResolution(dir, DECLARED, undefined, () => {
+        throw new Error("an authoritative lockfile must not read the memo");
+      }).locator?.reference,
+    ).toBe("12.3.4");
   });
 });

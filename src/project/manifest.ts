@@ -17,7 +17,7 @@ import {
   versionFileFor,
   warnsOnMismatch,
 } from "../config/table.ts";
-import { applyEnvFile, envDisabled, envFlag, loadEnvFileFrom } from "./env.ts";
+import { applyEnvFile, envDisabled, envFlag, isEnvFileEligible, loadEnvFileFrom } from "./env.ts";
 import { hashFromIntegrity } from "./lockfile.ts";
 import { loadVersionFile, readVersionFile, type VersionFile } from "./version-file.ts";
 import { advisory, messages, UsageError, VALIDATION_WARNING_PREFIX } from "../errors.ts";
@@ -35,6 +35,16 @@ import type {
   ParseSpecOptions,
   ProjectSpec,
 } from "../types.ts";
+
+/** Hidden-hook evidence from the actual project and environment lookup. */
+export interface ProjectSearchTrace {
+  scope: string;
+  environmentStop: string;
+  readonly directories: string[];
+  nodeModules: boolean;
+  projectSettings?: ReadonlySet<string>;
+  versionFile?: string;
+}
 
 /** Directories inside a `node_modules` are skipped, so a dependency cannot hijack its host. */
 export const NODE_MODULES_RE = /[\\/]node_modules[\\/](@[^\\/]*[\\/])?([^@\\/][^\\/]*)$/;
@@ -206,6 +216,7 @@ export function findProjectSpec(
     mutating?: boolean;
     here?: boolean;
     tool?: string;
+    trace?: ProjectSearchTrace;
   },
 ): ProjectSpec {
   const initialCwd = resolve(cwd);
@@ -231,6 +242,13 @@ export function findProjectSpec(
   // §03.2 — set once the env file has been found *or* the walk has left the
   // project; either way no further directory is asked for one.
   let envSearchOver = false;
+  const trace = options?.trace;
+  if (trace !== undefined) {
+    trace.scope = initialCwd;
+    trace.environmentStop = initialCwd;
+    trace.directories.length = 0;
+    trace.nodeModules = false;
+  }
 
   // `envOnly` swaps the stop condition for "the env-file search is over"; both
   // forms still terminate at the filesystem root, where `dirname(d) === d`.
@@ -240,6 +258,9 @@ export function findProjectSpec(
   ) {
     currentDir = nextDir;
     nextDir = dirname(currentDir);
+    if (trace !== undefined) {
+      trace.directories.push(currentDir);
+    }
 
     // §03.1 — `--here` mutates the manifest the user is standing in, full stop.
     // The climb continues for the env file alone (which may carry the registry
@@ -252,39 +273,27 @@ export function findProjectSpec(
     // Step 1 — a vendored dependency must never speak for its host, and that
     // includes its env file, so this runs before the env file is loaded.
     if (NODE_MODULES_RE.test(currentDir)) {
+      if (trace) trace.nodeModules = true;
       continue;
     }
 
-    // Step 2 — only the *closest* env file is ever applied (§03.2), and only
-    // from inside the project.
-    //
-    // §11.6 already describes the search as reaching "only directories at or
-    // below the project root", but the stop condition it names — a manifest
-    // carrying `packageManager` — is the *manifest* walk's, and an unpinned
-    // project has none: the common case climbed to `/`. That is how a
-    // `/tmp/.jup.env` written by any user on a shared host governs every build
-    // run under `/tmp` by every other user, and §03.2's prefix filter does not
-    // help, because the variables it admits are exactly the ones worth
-    // hijacking. The boundary is the project itself — the first directory
-    // carrying its own `package.json` or `.git` — and the file *in* that
-    // directory still applies, which is the case anyone writes deliberately.
-    //
-    // The boundary is tested only when the walk is about to climb past this
-    // directory, so the exact-pin fast path (§16, Build shape; one directory, stop) pays
-    // nothing for it and every other run pays one `stat` on a dentry the
-    // manifest read is about to want anyway.
-    // {@link INSIDE_NODE_MODULES_RE} rather than the tail match above: a
-    // dependency's `src` directory is not the project either, and it is not the
-    // project's boundary — the walk keeps looking above it for the *host's* env
-    // file, which is the one that legitimately applies.
+    // §03.2 — only the closest env file applies, at or inside the project
+    // boundary (nearest package.json or .git), never an ancestor's environment.
+    // A dependency inside node_modules does not become a boundary or speak for
+    // its host. The manifest walk may still find an ancestor's monorepo pin.
     if (!envSearchOver && !INSIDE_NODE_MODULES_RE.test(currentDir)) {
       const loaded = loadEnvFileFrom(currentDir);
+      if (loaded !== null && trace) {
+        trace.environmentStop = currentDir;
+        trace.projectSettings = new Set(Object.keys(loaded.vars).filter(isEnvFileEligible));
+      }
       if (loaded !== null) {
         applyEnvFile(loaded.vars, loaded.path);
         envFilePath = loaded.path;
         envSearchOver = true;
       } else if (nextDir === currentDir || isProjectBoundary(currentDir)) {
         envSearchOver = true;
+        if (trace) trace.environmentStop = currentDir;
       }
     }
 
@@ -307,6 +316,7 @@ export function findProjectSpec(
     // ordinary shape. Only the nearest one is kept, as with the env file above.
     if (versionFileSpec !== undefined && versionFile === undefined) {
       versionFile = loadVersionFile(currentDir, versionFileSpec) ?? undefined;
+      if (trace) trace.versionFile = versionFile?.path;
     }
 
     // Step 3 — read the manifest.
@@ -358,6 +368,7 @@ export function findProjectSpec(
     }
   }
 
+  if (trace) trace.scope = currentDir;
   const specDisabled = projectSpecFlag && envDisabled(ENV.ENABLE_PROJECT_SPEC);
 
   const result = ((): ProjectSpec => {
