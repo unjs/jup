@@ -119,7 +119,7 @@ src/net       http, registry, npmrc, tls, proxy
 src/verify    integrity, trust
 src/cache     store, install, tar
 src/run       exec, native
-src/commands  cli, info, shims, self-install, self-upgrade, usage
+src/commands  cli, env resolution/cache evidence/hooks, info, shims, self-install, self-upgrade, usage
 ```
 
 `test/unit` and `test/conformance` are the nearest executable examples.

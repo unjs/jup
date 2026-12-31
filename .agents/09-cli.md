@@ -614,16 +614,50 @@ from — and prints, for `eval`, **one complete `PATH` assignment**:
   report (§09.9). It may ask the registry, since it is not run from a hook. A
   failed resolution is `reference: null` with the failure's sentence in an
   `error` field. It refuses `--shell` and `--use-on-cd`.
+* The hidden `--hook` form is the refresh operation used by cached POSIX shell
+  registrations. It emits the ordinary `PATH` line followed by quoted
+  assignments containing the candidate filenames, dependency fingerprints and
+  kinds, registered settings and their values, the cache scope and entry
+  identity, the applied `PATH`, and an absolute seconds-since-epoch
+  `valid-until` (`0` means no time limit). Recording nothing is a valid eager
+  answer, not an error; this keeps unsupported resolution shapes and unsafe
+  environment overrides on today's path. Bash's combined registration omits
+  these declarations so Bash 3.2 can still evaluate it; its compatible refresh
+  receives the same metadata as zsh. `--json` refuses `--hook` as it does
+  `--use-on-cd`.
 * `--use-on-cd` appends a block that re-runs the line on every directory
   change. The hook body names this jup by absolute path — §10.2's host runtime
   and the entry's realpath — rather than a bare `jup`, which would start under
   whichever `node` the line just put on `PATH`, possibly one too old to run jup.
   It calls the base command with the flag dropped, so it evaluates one `PATH`
-  line and never re-registers. Registration is idempotent per dialect:
-  `add-zsh-hook -D` before `add` on zsh; on bash a `PROMPT_COMMAND` entry
-  appended once, on its own line, whose function returns early unless `$PWD`
-  changed; function redefinition on fish's `--on-variable PWD`; and a
-  sentinel-guarded `prompt` wrapper on powershell, gated the same way.
+  line and never re-registers. Zsh and Bash 4.2+ also run before each prompt so
+  file, environment, `PATH`, store, entry and validity changes cannot hide
+  between directory transitions. Zsh's `chpwd` and `precmd` registrations and
+  Bash's `PROMPT_COMMAND` entry are idempotent. Before starting JUP, zsh uses
+  its builtins and `zsh/stat`, while Bash uses builtins, file reads, globs and
+  physical-path checks to compare the recorded evidence. Unseen candidate
+  paths force one learning refresh; previously learned parent, child and
+  sibling paths may then share a cache. Discovery records the selected project,
+  every searched directory, and the ancestor covering both. An env-file boundary
+  is not a manifest-search boundary. Selected manifests remain dependencies,
+  and env-file-supplied settings are checked through their file, without
+  weakening ambient environment precedence. A live resolution memo records
+  its path and exact expiry from the same read that selected it; an expired
+  memo never freezes a cached answer.
+  Unprovable evidence, an unavailable
+  module, a changed `PATH`, and refresh failures stay eager. Bash records the
+  input and output fingerprints across a refresh, reusing a baseline only
+  within one dependency set and project root. Bash compares file contents by
+  framing every NUL-delimited chunk with its byte length and delimiter, followed
+  by a distinct EOF frame; NUL itself is never stored in a shell variable. Empty,
+  text-only and binary files therefore have exact, mutually distinct evidence.
+  A failed, empty or malformed refresh leaves the caller's prior status and `PATH` intact. Bash before 4.2
+  retains its eager resolver and directory-only guard: each directory
+  transition runs JUP, while repeated prompts in that directory return early
+  without attempting the modern declarations. Fish and PowerShell keep their
+  existing registrations: function redefinition is used on fish's
+  `--on-variable PWD`, and a sentinel-guarded `prompt` wrapper on powershell
+  is gated on the location having moved.
 * `--shell` selects the dialect: `bash`, `zsh`, `fish` or `powershell`. Absent,
   `SHELL`'s basename infers it (§11.5) — `sh`, `dash`, `ksh`, `mksh` and `ash`
   answer `bash` for the line, but refuse `--use-on-cd`, whose block needs bash's

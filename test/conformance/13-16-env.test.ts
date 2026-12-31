@@ -518,7 +518,7 @@ describe("jup env --json", () => {
     expect(typeof report.runtimes[0]!.error).toBe("string");
   });
 
-  it.each(["--shell", "--use-on-cd"])("refuses --json together with %s", async (flag) => {
+  it.each(["--shell", "--use-on-cd", "--hook"])("refuses --json together with %s", async (flag) => {
     const args = flag === "--shell" ? ["--json", flag, "zsh"] : ["--json", flag];
 
     const result = await env(createFixture(), args);
@@ -588,15 +588,25 @@ function global:prompt {
 
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toBe("");
-    // The hook calls the flag-free command, so it never re-registers itself.
-    expect(result.stdout).toBe(line.stdout + hooks[dialect]);
+    // POSIX metadata is generated separately by `env --hook`, so this block
+    // registers callbacks but never re-registers itself.
+    if (dialect === "zsh" || dialect === "bash") {
+      expect(result.stdout.startsWith(line.stdout)).toBe(true);
+      expect(result.stdout).toContain(`env --hook --shell ${dialect}`);
+      expect(result.stdout).toContain(
+        dialect === "zsh" ? "add-zsh-hook chpwd _jup_env" : "PROMPT_COMMAND=",
+      );
+      expect(result.stdout).not.toContain("--use-on-cd");
+    } else {
+      expect(result.stdout).toBe(line.stdout + hooks[dialect]);
+    }
   });
 
   it("registers the hook even when there is no line to print", async () => {
     const result = await env(unresolvable(), ["--shell", HOST, "--use-on-cd"], { PATH: "" });
 
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).not.toContain("PATH");
+    expect(result.stdout).not.toContain(POSIX ? "export PATH" : "$env:PATH =");
     expect(result.stdout).toContain(
       POSIX ? "add-zsh-hook chpwd _jup_env" : "function global:prompt",
     );

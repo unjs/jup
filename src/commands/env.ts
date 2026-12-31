@@ -19,7 +19,7 @@ import {
 } from "../config/table.ts";
 import { findProjectSpec, reconcile } from "../project/manifest.ts";
 import { getFallbackLocator, resolveSpec } from "../version/resolve.ts";
-import { readKnownResolution } from "../project/lockfile.ts";
+import { readCachedEntry, readCachedResolution, readKnownResolution } from "../project/lockfile.ts";
 import { isDefaultFresh, isInsideInstallFolder, readInstalledSpec } from "../cache/store.ts";
 import { shimDirectoryFor } from "../run/exec.ts";
 import { envDisabled } from "../project/env.ts";
@@ -27,6 +27,16 @@ import { messages, UsageError } from "../errors-cold.ts";
 import { parse } from "../version/semver.ts";
 import { out } from "../utils/log.ts";
 import { runCwd, runEnv } from "../utils/context.ts";
+import {
+  createEnvironmentTrace,
+  hookMetadata,
+  traceDefault,
+  traceEntry,
+  traceProject,
+  traceResolution,
+  type EnvironmentTrace,
+} from "./env-fastpath.ts";
+import { fingerprintHook } from "./env-hook.ts";
 import { materialise, resolutionDirFor, resolveExactPin } from "../main.ts";
 import { firstValue, hasFlag, parseArgs } from "./args.ts";
 import type { ProjectSpec } from "../types.ts";
@@ -62,6 +72,7 @@ export interface RuntimeEnvironment {
 export async function resolveRuntimeEnvironments(
   cwd: string,
   staleDefault = true,
+  trace?: EnvironmentTrace,
 ): Promise<RuntimeEnvironment[]> {
   // bun, deno and nub read the same package-manager fields: one walk serves all three.
   let managerSpec: ProjectSpec | undefined;
@@ -71,16 +82,25 @@ export async function resolveRuntimeEnvironments(
     let walked = false;
     try {
       const specResult = isRuntime(name)
-        ? findProjectSpec(cwd, { projectSpecFlag: true, tool: name })
-        : (managerSpec ??= findProjectSpec(cwd, { projectSpecFlag: true, tool: name }));
+        ? findProjectSpec(cwd, { projectSpecFlag: true, tool: name, trace: trace?.search })
+        : (managerSpec ??= findProjectSpec(cwd, {
+            projectSpecFlag: true,
+            tool: name,
+            trace: trace?.search,
+          }));
       walked = true;
-      if (pinnedName(specResult) !== name && shimDirectoryFor(name) === undefined) continue;
-      resolved.push(await resolveRuntimeEnvironment(name, specResult, staleDefault));
+      const selected = pinnedName(specResult) === name || shimDirectoryFor(name) !== undefined;
+      // Keep node discovery for empty environments, but not unused manager walks.
+      if (trace !== undefined && (selected || isRuntime(name)))
+        traceProject(trace, specResult, trace.search);
+      if (!selected) continue;
+      resolved.push(await resolveRuntimeEnvironment(name, specResult, staleDefault, trace));
     } catch (error) {
       // A walk that failed — a malformed `package.json` — cannot say whether the
       // project pins the name: `node` reports it, the others only where their
       // own shim would meet the same failure.
       if (!walked && !isRuntime(name) && shimDirectoryFor(name) === undefined) continue;
+      if (trace !== undefined) trace.disabled = true;
       resolved.push({
         name,
         reference: null,
@@ -97,11 +117,14 @@ export async function resolveRuntimeEnvironments(
  * §01.3 steps 3–6 for one runtime, minus auto-pin, the install and the
  * handover. The expired memo is deliberately not used as a stale answer
  * (§09.18): where the store cannot confirm, the shims stay authoritative.
+ * `resolveSpec` may refresh an expired project memo, so consumers needing
+ * byte-identical offline semantics supply `readCachedEntry` themselves.
  */
 async function resolveRuntimeEnvironment(
   name: string,
   specResult: ProjectSpec,
   staleDefault: boolean,
+  trace?: EnvironmentTrace,
 ): Promise<RuntimeEnvironment> {
   const fallback = getFallbackLocator(name, { transparent: false, project: specResult });
   const reconciled = reconcile(specResult, fallback, { requestedName: name, transparent: false });
@@ -112,11 +135,27 @@ async function resolveRuntimeEnvironment(
     !envDisabled(ENV.DEFAULT_TO_LATEST) &&
     !isDefaultFresh(name);
 
+  if (trace !== undefined && !("range" in reconciled)) traceDefault(trace, name, shimsOwnDefault);
+
+  if (shimsOwnDefault && trace !== undefined) trace.disabled = true;
   const projectDir = resolutionDirFor(specResult, reconciled, descriptor, undefined);
+  const exact = resolveExactPin(descriptor);
+  const now = trace === undefined ? undefined : Date.now();
+  const memo =
+    trace === undefined || projectDir === undefined
+      ? undefined
+      : readCachedEntry(projectDir, descriptor, now);
+  const cached =
+    projectDir === undefined || memo === null
+      ? null
+      : now === undefined
+        ? readCachedResolution(projectDir, descriptor)
+        : readCachedResolution(projectDir, descriptor, now, memo);
   const known =
-    (projectDir === undefined ? null : readKnownResolution(projectDir, descriptor).locator) ??
-    resolveExactPin(descriptor);
-  const locator = known ?? (await resolveSpec(descriptor, { allowTags: true }));
+    projectDir === undefined
+      ? null
+      : readKnownResolution(projectDir, descriptor, now, () => cached);
+  const locator = known?.locator ?? exact ?? (await resolveSpec(descriptor, { allowTags: true }));
   if (locator === null) throw new UsageError(messages.failedToResolve(descriptor.range, name));
 
   // A custom URL pin (§04.1 step 1) has no store marker to probe; the shims own it.
@@ -126,6 +165,14 @@ async function resolveRuntimeEnvironment(
   const tableSpec = getTableSpec(locator);
   const bin = installed?.bin ?? (tableSpec === undefined ? undefined : resolveSpecBin(tableSpec));
   const entry = bin?.[name];
+
+  if (trace !== undefined && !shimsOwnDefault) {
+    traceResolution(trace, projectDir, descriptor, exact !== null, installed, known);
+    traceEntry(
+      trace,
+      installed === null || entry === undefined ? undefined : join(installed.location, entry),
+    );
+  }
 
   return {
     name,
@@ -181,8 +228,8 @@ function psQuote(value: string): string {
  * the command that prints that line. The list separator is the host's
  * (`path.delimiter`) in every dialect: PowerShell on POSIX uses `:` too.
  *
- * Each hook calls the base command (no `--use-on-cd`), runs once per directory
- * change, and registers idempotently, so evaluating the block twice hooks once.
+ * Each hook appends flag-free refresh behavior without re-registering itself;
+ * supported POSIX caches first compare bounded, already-resolved evidence.
  */
 interface Dialect {
   quote: (value: string) => string;
@@ -196,32 +243,16 @@ const DIALECTS: Record<ShellDialect, Dialect> = {
   zsh: {
     quote: shQuote,
     line: posixLine,
-    hook: (jup) => `_jup_env() {
-  eval "$(${jup} env --shell zsh 2>/dev/null)"
-}
-autoload -Uz add-zsh-hook
-add-zsh-hook -D chpwd _jup_env
-add-zsh-hook chpwd _jup_env
-`,
+    hook: (jup) => fingerprintHook("zsh", jup),
   },
-  // `PROMPT_COMMAND` runs before every prompt, so the function gates on the
-  // directory having changed. The entry is appended on its own line: a value
-  // ending in `;` would otherwise become `;;`, a syntax error on every prompt.
+  // Modern Bash validates cached evidence before every prompt; its legacy
+  // branch runs on directory changes only. The entry is prepended on its own
+  // line: a value ending in `;` would otherwise become `;;`, a syntax error on
+  // every prompt.
   bash: {
     quote: shQuote,
     line: posixLine,
-    hook: (jup) => `_jup_env() {
-  [[ $PWD == "\${_JUP_ENV_PWD-}" ]] && return
-  _JUP_ENV_PWD=$PWD
-  eval "$(${jup} env --shell bash 2>/dev/null)"
-}
-_JUP_ENV_PWD=$PWD
-case \${PROMPT_COMMAND-} in
-*_jup_env*) ;;
-*) PROMPT_COMMAND="\${PROMPT_COMMAND:+$PROMPT_COMMAND
-}_jup_env" ;;
-esac
-`,
+    hook: (jup) => fingerprintHook("bash", jup),
   },
   fish: {
     quote: fishQuote,
@@ -358,7 +389,7 @@ const ENV_REPORT_VERSION = 1;
 /** §09.18 — print, for `eval`, the one `PATH` assignment for this directory. */
 export async function cmdEnv(args: string[], handover = false): Promise<number> {
   const parsed = parseArgs(args, {
-    booleans: ["--json", "--use-on-cd"],
+    booleans: ["--json", "--use-on-cd", "--hook"],
     strings: ["--shell"],
   });
   if (parsed.positionals.length > 0) {
@@ -367,12 +398,16 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
 
   const json = hasFlag(parsed, "--json");
   const useOnCd = hasFlag(parsed, "--use-on-cd");
+  const hook = hasFlag(parsed, "--hook");
   const requested = firstValue(parsed, "--shell");
   if (json && requested !== undefined) {
     throw new UsageError(`The 'jup env' command cannot take --json and --shell together`);
   }
   if (json && useOnCd) {
     throw new UsageError(`The 'jup env' command cannot take --json and --use-on-cd together`);
+  }
+  if (json && hook) {
+    throw new UsageError(`The 'jup env' command cannot take --json and --hook together`);
   }
 
   if (json) {
@@ -383,9 +418,14 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
 
   // Validated before any resolution work, so a typo fails fast.
   const inferred = requested === undefined ? inferShell() : undefined;
-  if (useOnCd && inferred !== undefined && inferred !== "bash" && POSIX_SHELLS.has(inferred)) {
+  if (
+    (useOnCd || hook) &&
+    inferred !== undefined &&
+    inferred !== "bash" &&
+    POSIX_SHELLS.has(inferred)
+  ) {
     throw new UsageError(
-      `jup env --use-on-cd cannot hook ${inferred}; pass --shell (bash, zsh, fish or powershell)`,
+      `jup env --${useOnCd ? "use-on-cd" : "hook"} cannot hook ${inferred}; pass --shell (bash, zsh, fish or powershell)`,
     );
   }
   const shell =
@@ -410,6 +450,10 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
   }
   const dialect = DIALECTS[shell];
 
+  if (hook && shell !== "bash" && shell !== "zsh") {
+    throw new UsageError("jup env --hook supports only bash and zsh");
+  }
+
   // The line runs from a shell hook on every directory change, so it never
   // waits on the registry: a version only the network could name is not in
   // the store either, and the shims answer it on demand (§09.18).
@@ -418,6 +462,9 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
   // whose keys are case-insensitive on Windows. A scoped run's environment is
   // already its own copy (`run/scoped.ts`). `PATH` is read first, before the
   // env-file merge (§03.2) replaces the object.
+  // Capture the caller's settings before the command's own offline override.
+  // Recording that internal mutation would invalidate every subsequent hook.
+  let trace = hook ? createEnvironmentTrace(runCwd()) : undefined;
   const env = runEnv();
   const path = inheritedPath(env);
   const offline = envDisabled(ENV.ENABLE_NETWORK);
@@ -425,7 +472,7 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
 
   // A failed resolution still prints the strip, so whatever a previous
   // directory put on `PATH` comes off and the shims answer instead.
-  const runtimes = await resolveRuntimeEnvironments(runCwd(), offline);
+  const runtimes = await resolveRuntimeEnvironments(runCwd(), offline, trace);
   const binDirs = runtimes.flatMap((runtime) => (runtime.binDir === null ? [] : [runtime.binDir]));
 
   const kept = path ? path.split(delimiter).filter((entry) => !isStorePathEntry(entry)) : [];
@@ -434,9 +481,28 @@ export async function cmdEnv(args: string[], handover = false): Promise<number> 
   // result prints nothing; the hook is still registered.
   if (entries.length > 0) out(`${dialect.line(entries)}\n`);
 
-  if (useOnCd) {
+  if (useOnCd || hook) {
     const self = await selfCommand(handover);
-    out(dialect.hook(self === undefined ? "jup" : self.map(dialect.quote).join(" ")));
+    // Combined registration must still parse on Bash 3.2. Bash learns the
+    // hidden metadata on its first compatible refresh; its eager path never
+    // requests that output.
+    if (hook && trace !== undefined && (shell === "zsh" || (shell === "bash" && !useOnCd))) {
+      // Both POSIX hidden modes share one metadata contract: the shell hook
+      // differs, but dependency path encodings and array shapes do not.
+      try {
+        out(
+          hookMetadata(
+            trace,
+            entries.join(delimiter),
+            self ?? [],
+            self?.map(dialect.quote).join(" ") ?? "",
+          ),
+        );
+      } catch {
+        // A partial or unprovable fingerprint must never suppress resolution.
+      }
+    }
+    if (useOnCd) out(dialect.hook(self === undefined ? "jup" : self.map(dialect.quote).join(" ")));
   }
   return 0;
 }
